@@ -1,0 +1,25 @@
+# stream-unpack-hdfs 配置示例
+# 复制为 config.toml 后修改；命令行只需要传 SOURCE 和 HDFS_TARGET。
+# 私钥、密文密码都属于敏感信息，请控制文件权限（chmod 600 config.toml）。
+
+[general]
+# 调试日志（也可用环境变量 RUST_LOG 覆盖）
+verbose = false
+
+[hdfs]
+# NameNode 地址。若 HDFS_TARGET 直接写成 hdfs://nn:9000/path，这里可以留空/删除。
+namenode = "hdfs://namenode:9000"
+# 覆盖已存在的 HDFS 文件（默认 false，即遇到已存在文件报错）
+overwrite = false
+# 丢弃 tar 条目路径开头的目录层数
+strip_components = 0
+
+[sftp]
+# 密码必须用 enc:v1: 密文，明文会被拒绝：
+#   export STREAM_UNPACK_KEY=$(stream-unpack-hdfs --gen-key)
+#   stream-unpack-hdfs --encrypt '你的密码'      # 输出 enc:v1:...
+password = "enc:v1:PASTE_ENCRYPTED_PASSWORD_HERE"
+
+# 也可以用私钥认证（与 password 二选一；两者同时存在时优先私钥）
+# key_path = "/etc/stream-unpack/id_ed25519"
+# key_passphrase = "enc:v1:PASTE_ENCRYPTED_PASSPHRASE_HERE"

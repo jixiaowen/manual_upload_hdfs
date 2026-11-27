@@ -1,0 +1,94 @@
+name: Build ARM64 binary (CentOS compatible)
+
+# 每次 push（任意分支/标签）后构建静态 aarch64 二进制并上传，可直接下载。
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      # cross 用 Docker 提供 aarch64 musl 工具链，产物是静态链接，
+      # 不依赖 CentOS 上的 glibc 版本（CentOS 7/8/9 ARM64 均可运行）。
+      - name: Install cross
+        uses: taiki-e/install-action@cross
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-unknown-linux-musl
+
+      - name: Build release binary
+        run: cross build --release --target aarch64-unknown-linux-musl
+
+      - name: Prepare version
+        id: vars
+        run: echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Verify static aarch64 binary
+        run: |
+          BIN=target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs
+          file "$BIN"
+          file "$BIN" | grep -q 'ARM aarch64'
+          file "$BIN" | grep -q 'statically linked'
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          NAME="stream-unpack-hdfs-aarch64-unknown-linux-musl"
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs dist/
+          cp config.example.toml README.md dist/
+          tar -czf "${NAME}.tar.gz" -C dist .
+          cp target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs "${NAME}"
+          sha256sum "${NAME}.tar.gz" "${NAME}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-unpack-hdfs-aarch64-${{ steps.vars.outputs.short_sha }}
+          path: |
+            stream-unpack-hdfs-aarch64-unknown-linux-musl
+            stream-unpack-hdfs-aarch64-unknown-linux-musl.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+
+      # 每次 push 生成一个可下载的 Release 资产，下载链接稳定、无需登录 Actions。
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ steps.vars.outputs.short_sha }}
+          name: ARM64 build ${{ steps.vars.outputs.short_sha }}
+          prerelease: true
+          files: |
+            stream-unpack-hdfs-aarch64-unknown-linux-musl
+            stream-unpack-hdfs-aarch64-unknown-linux-musl.tar.gz
+            SHA256SUMS
+          body: |
+            静态 aarch64 (musl) 二进制，适用于 ARM64 架构的 CentOS 7/8/9。
+            使用方法：见压缩包中的 README.md 与 config.example.toml。
+            校验：`sha256sum -c SHA256SUMS`
+
+      - name: Write download summary
+        run: |
+          {
+            echo "### 二进制已构建完成"
+            echo ""
+            echo "- [下载 Release 资产](https://github.com/${{ github.repository }}/releases/tag/build-${{ steps.vars.outputs.short_sha }})"
+            echo "- [下载 Actions artifact](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } >> "$GITHUB_STEP_SUMMARY"

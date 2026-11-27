@@ -1,0 +1,32 @@
+[package]
+name = "stream-unpack-hdfs"
+version = "0.1.0"
+edition = "2021"
+description = "Streaming archive unpacker: local/SFTP tar source to HDFS target, no local disk spooling"
+
+[dependencies]
+aes-gcm = "0.11"
+anyhow = "1"
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+getrandom = "0.4"
+hdfs-native = "0.15"
+pbkdf2 = { version = "0.13", features = ["sha2"] }
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+tar = "0.4"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io-util"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+zip = "9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

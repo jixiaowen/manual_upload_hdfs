@@ -42,24 +42,30 @@ jobs:
             -v "$PWD:/src" -w /src \
             "$IMAGE" bash -lc '
               set -euo pipefail
-              # CentOS 7 is EOL: point yum at the vault archives.
+              # CentOS 7 is EOL. ARM64 archives are under /altarch/, NOT /centos/;
+              # https://vault.centos.org/centos/7/os/aarch64/ returns 404.
+              rm -f /etc/yum.repos.d/*.repo
+              if [ -f /etc/yum/pluginconf.d/fastestmirror.conf ]; then
+                sed -i "s/^enabled=1/enabled=0/" /etc/yum/pluginconf.d/fastestmirror.conf
+              fi
               printf "%s\n" \
                 "[base]" \
                 "name=CentOS-7-Base" \
-                "baseurl=https://vault.centos.org/centos/7/os/aarch64/" \
+                "baseurl=https://vault.centos.org/altarch/7/os/aarch64/" \
                 "gpgcheck=0" \
                 "enabled=1" \
                 "[updates]" \
                 "name=CentOS-7-Updates" \
-                "baseurl=https://vault.centos.org/centos/7/updates/aarch64/" \
+                "baseurl=https://vault.centos.org/altarch/7/updates/aarch64/" \
                 "gpgcheck=0" \
                 "enabled=1" \
                 "[extras]" \
                 "name=CentOS-7-Extras" \
-                "baseurl=https://vault.centos.org/centos/7/extras/aarch64/" \
+                "baseurl=https://vault.centos.org/altarch/7/extras/aarch64/" \
                 "gpgcheck=0" \
                 "enabled=1" \
                 > /etc/yum.repos.d/CentOS-Base.repo
+              yum clean all
               yum install -y gcc make curl tar gzip ca-certificates krb5-libs
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               . /root/.cargo/env

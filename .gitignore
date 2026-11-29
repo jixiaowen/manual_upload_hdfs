@@ -1,3 +1,6 @@
 /target
 /config.toml
 *.local.toml
+
+# 本地构建日志
+build-test.log

@@ -29,34 +29,46 @@
 - `.Z` 使用内置解码器（LSB-first 位序、9 位起始码宽、256=CLEAR、无结束码），
   只维护不超过 `2^16` 项的 prefix/suffix 字典，不加载整个文件到内存。
 
-## 下载 ARM64 (CentOS) 可执行二进制
+## 下载可执行二进制（麒麟 V10 / x86_64 + aarch64）
 
-仓库内置 GitHub Action：每次 **push**（任意分支或 `v*` 标签）在 ARM64 的
-**CentOS 7 容器**中原生构建 `aarch64` 动态链接二进制（glibc 2.17），
-CentOS 7/8/9 的 ARM64 机器可直接运行。
+仓库内置 GitHub Action：每次 **push**（任意分支或 `v*` 标签）同时构建
+**x86_64** 与 **aarch64** 两个动态链接二进制（glibc 2.17 基线），
+可直接在**银河麒麟 V10**（SP1/SP2/SP3，glibc 2.28，x86_64 与 aarch64 均可）上运行，
+同样兼容 CentOS 7/8/9、RHEL / Rocky / Alma 8/9、openEuler 20.03+、Ubuntu 20.04+。
+
+> 构建基线说明：glibc 向下兼容，在 glibc 2.17 的系统上编译出的产物可以在更高版本系统上运行，
+> 因此构建环境使用 manylinux2014（CentOS 7 兼容）镜像。构建后 workflow 会校验产物的
+> 最高 GLIBC 符号版本不超过 2.17，避免在麒麟 V10 上出现 `GLIBC_2.xx not found`。
 
 > 为什么不是静态 musl 版：HDFS 的 Kerberos 认证通过 GSSAPI 运行时加载
 > `libgssapi_krb5.so`，而静态 musl 不支持 `dlopen`。因此产物为动态链接，
-> 目标机需安装 `krb5-libs`（提供 `libgssapi_krb5.so`）。
+> 目标机需安装 `krb5-libs`（提供 `libgssapi_krb5.so`，麒麟 V10 默认已安装）。
 
 两种下载方式（推送完成后在 Actions 页面也能看到摘要链接）：
 
 1. **Release 资产（推荐，无需登录）**：Actions 每次推送会生成 tag 为
-   `build-<短commit>` 的预发布 Release，下载其中的
-   `stream-unpack-hdfs-aarch64-centos7.tar.gz`（含二进制、`README.md`、
-   `config.example.toml`）或单独的二进制文件。
-2. **Actions artifact**：进入对应 workflow run 页面，下载
-   `stream-unpack-hdfs-aarch64-<短commit>`。
+   `build-<短commit>` 的预发布 Release，其中包含两个架构的二进制与压缩包
+   （压缩包含二进制、`README.md`、`config.example.toml`）：
 
-校验与试运行：
+   | 平台 | 二进制 | 打包 |
+   | --- | --- | --- |
+   | x86_64（Intel/AMD/海光/兆芯） | `stream-unpack-hdfs-x86_64-kylin-v10` | `...-x86_64-kylin-v10.tar.gz` |
+   | aarch64（飞腾/鲲鹏） | `stream-unpack-hdfs-aarch64-kylin-v10` | `...-aarch64-kylin-v10.tar.gz` |
+
+2. **Actions artifact**：进入对应 workflow run 页面，分别下载
+   `stream-unpack-hdfs-x86_64-kylin-v10-<短commit>` 和
+   `stream-unpack-hdfs-aarch64-kylin-v10-<短commit>`。
+
+校验与试运行（`uname -m` 输出 `x86_64` 或 `aarch64`，取对应文件）：
 
 ```bash
 sha256sum -c SHA256SUMS
-chmod +x stream-unpack-hdfs-aarch64-centos7
-./stream-unpack-hdfs-aarch64-centos7 --version
+chmod +x stream-unpack-hdfs-<arch>-kylin-v10
+./stream-unpack-hdfs-<arch>-kylin-v10 --version
 ```
 
-工作流文件：`.github/workflows/build-arm64.yml`。手动触发也可用（Actions → Run workflow）。
+工作流文件：`.github/workflows/build-linux.yml`。手动触发也可用（Actions → Run workflow），
+可指定 Rust 工具链版本；若仓库已开通 arm64 runner，勾选 `native_arm_runner` 可跳过 QEMU 模拟、显著提速。
 
 ## 配置与加密（重要）
 

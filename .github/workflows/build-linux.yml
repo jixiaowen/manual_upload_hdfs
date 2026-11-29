@@ -10,9 +10,13 @@ name: Build Linux binaries (Kylin V10 / x86_64 + aarch64 / Kerberos enabled)
 #     RHEL/Rocky/Alma 8/9、openEuler 20.03+、Ubuntu 20.04+。
 #
 # 为什么不再用 centos:7 镜像直接编译：
-#   CentOS 7 已于 2024-06 EOL，官方 yum 源（mirrorlist/vault.centos.org）已不可用，
-#   容器内 `yum install` 必然失败，这是原 workflow 编译不通过的根因。
-#   manylinux2014 镜像自带 gcc/make/git/curl 且内置可用的 vault 源，无需联网装包。
+#   CentOS 7 已于 2024-06 EOL，官方 yum 源（mirrorlist/vault.centos.org）已不可用/不稳定，
+#   容器内 `yum install` 极易失败，且镜像内工具链老旧、每次都要联网装 Rust。
+#   manylinux2014 镜像自带 gcc 10 / make / git / curl，无需装包，构建可重复。
+#
+# 踩坑记录：脚本里不要用 `xxx | head -1` 或 `xxx | grep -q`。
+#   下游提前退出会让上游进程收到 SIGPIPE（退出码 141），在 `set -o pipefail` 下会
+#   直接中断整个构建。统一改用 `awk 'NR==1'` 或先把输出存进变量再匹配。
 #
 # 为什么不是 musl 静态版：Kerberos 走 GSSAPI，需要运行时 dlopen libgssapi_krb5.so，
 #   而静态 musl 不支持 dlopen；所以产物为动态链接，目标机需安装 krb5-libs。
@@ -30,7 +34,7 @@ on:
         default: stable
         type: string
       native_arm_runner:
-        description: "aarch64 使用原生 arm64 runner（ubuntu-24.04-arm，需仓库已开放 arm64 runner）"
+        description: "aarch64 使用原生 arm64 runner（ubuntu-24.04-arm，需仓库已开放 arm64 runner；默认走 QEMU 模拟）"
         required: false
         default: false
         type: boolean
@@ -41,14 +45,16 @@ permissions:
 env:
   # 所有产物统一的 glibc 基线，用于编译后校验
   GLIBC_BASELINE: "2.17"
-  RUST_VERSION: ${{ inputs.rust_version || 'stable' }}
+  RUST_VERSION: ${{ github.event.inputs.rust_version || 'stable' }}
   # 产物名带 kylin-v10 前缀，便于运维选型；实际兼容范围见上方注释
   SUFFIX: kylin-v10
 
 jobs:
   build:
     name: build ${{ matrix.arch }}
-    runs-on: ${{ (matrix.arch == 'aarch64' && inputs.native_arm_runner == true) && 'ubuntu-24.04-arm' || matrix.runner }}
+    # 默认所有架构都在 x86_64 runner 上构建：aarch64 通过 QEMU + manylinux2014_aarch64 原生镜像。
+    # 若仓库已开通 arm64 runner，可在 workflow_dispatch 时勾选 native_arm_runner 提速。
+    runs-on: ${{ (matrix.arch == 'aarch64' && github.event.inputs.native_arm_runner == 'true') && 'ubuntu-24.04-arm' || matrix.runner }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -71,7 +77,7 @@ jobs:
 
       # aarch64 默认在 x86 runner 上用 QEMU 原生镜像构建；若启用原生 arm runner 则跳过。
       - name: Enable QEMU (arm64 emulation)
-        if: matrix.arch == 'aarch64' && inputs.native_arm_runner != true
+        if: matrix.arch == 'aarch64' && github.event.inputs.native_arm_runner != 'true'
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
@@ -90,36 +96,42 @@ jobs:
           NAME: ${{ steps.vars.outputs.name }}
         run: |
           set -euo pipefail
-          docker run --rm \
+          # 脚本通过 heredoc 从 stdin 传入容器（bash -s），避免在 '...' 里嵌套引号踩坑。
+          docker run --rm -i \
             --platform "$PLATFORM" \
             -v "$PWD:/src" -w /src \
-            -e ARCH="$ARCH" -e NAME="$NAME" -e RUST_VERSION="$RUST_VERSION" \
-            "$IMAGE" bash -lc '
-              set -euo pipefail
-              echo "== 环境检查 =="
-              ldd --version | head -1
-              gcc --version | head -1
-              uname -m
+            -e ARCH="$ARCH" \
+            -e NAME="$NAME" \
+            -e RUST_VERSION="$RUST_VERSION" \
+            -e CARGO_TERM_COLOR=always \
+            "$IMAGE" bash -ls <<'CONTAINER_SCRIPT'
+          set -euo pipefail
+          # 不要用 `xxx | head -1` 或 `xxx | grep -q`：下游提前退出会让上游收到
+          # SIGPIPE（退出码 141），在 pipefail 下会直接中断整个构建。
+          echo "== 环境检查 =="
+          ldd --version | awk 'NR==1'
+          gcc --version | awk 'NR==1'
+          uname -m
 
-              echo "== 安装 Rust 工具链 =="
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-              sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
-              . "$HOME/.cargo/env"
-              rustc --version
-              cargo --version
+          echo "== 安装 Rust 工具链 =="
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+          . "$HOME/.cargo/env"
+          rustc --version
+          cargo --version
 
-              echo "== 编译（--locked，不复写 Cargo.lock）=="
-              cargo build --release --locked
+          echo "== 编译（--locked，不复写 Cargo.lock）=="
+          cargo build --release --locked
 
-              echo "== 打包 =="
-              mkdir -p dist
-              install -m 0755 target/release/stream-unpack-hdfs dist/
-              cp config.example.toml README.md dist/
-              tar -czf "${NAME}.tar.gz" -C dist .
-              install -m 0755 target/release/stream-unpack-hdfs "${NAME}"
-              sha256sum "${NAME}" "${NAME}.tar.gz" > "SHA256SUMS.${ARCH}"
-              cat "SHA256SUMS.${ARCH}"
-            '
+          echo "== 打包 =="
+          mkdir -p dist
+          install -m 0755 target/release/stream-unpack-hdfs dist/
+          cp config.example.toml README.md dist/
+          tar -czf "${NAME}.tar.gz" -C dist .
+          install -m 0755 target/release/stream-unpack-hdfs "${NAME}"
+          sha256sum "${NAME}" "${NAME}.tar.gz" > "SHA256SUMS.${ARCH}"
+          cat "SHA256SUMS.${ARCH}"
+          CONTAINER_SCRIPT
 
       - name: Verify binary (arch / glibc baseline / runtime deps)
         env:
@@ -127,12 +139,24 @@ jobs:
           FILE_ARCH: ${{ matrix.file_arch }}
         run: |
           set -euo pipefail
-          file "$NAME"
-          file "$NAME" | grep -q "$FILE_ARCH"
-          file "$NAME" | grep -q 'dynamically linked'
+          # 不使用 `file ... | grep -q`：grep -q 命中即退出，会让 file 收到 SIGPIPE（141）。
+          FILE_OUT=$(file -b "$NAME")
+          echo "$FILE_OUT"
+          case "$FILE_OUT" in
+            *"$FILE_ARCH"*) ;;
+            *) echo "::error::架构不符，期望 $FILE_ARCH"; exit 1 ;;
+          esac
+          case "$FILE_OUT" in
+            *"dynamically linked"*) ;;
+            *) echo "::error::产物不是动态链接二进制"; exit 1 ;;
+          esac
 
           # 1) 最高 GLIBC 符号版本必须 <= 基线（否则在麒麟 V10 上会报 GLIBC_x.y not found）
           MAX_GLIBC=$(objdump -T "$NAME" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1 | sed 's/^GLIBC_//')
+          if [ -z "$MAX_GLIBC" ]; then
+            echo "::error::未能从产物中解析出 GLIBC 符号版本，产物可能异常"
+            exit 1
+          fi
           NEWEST=$(printf '%s\n%s\n' "$MAX_GLIBC" "$GLIBC_BASELINE" | sort -V | tail -1)
           echo "最高 GLIBC 符号: $MAX_GLIBC（基线 $GLIBC_BASELINE）"
           if [ "$NEWEST" != "$GLIBC_BASELINE" ]; then
@@ -173,10 +197,11 @@ jobs:
             echo "- 校验：\`sha256sum -c SHA256SUMS.${{ matrix.arch }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # 单个 Release job 汇总两个架构，避免多个 matrix 分支同时写同一个 Release 冲突
+  # 单个 Release job 汇总所有架构，避免多个 matrix 分支同时写同一个 Release 冲突。
+  # 任一架构构建成功即发布（部分成功也能拿到可用产物），全部失败则不发布。
   release:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !cancelled()
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -195,13 +220,25 @@ jobs:
         run: echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Merge SHA256SUMS
+        id: pack
         run: |
           set -euo pipefail
           ls -l
-          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
-          rm -f SHA256SUMS.*
-          echo "---- SHA256SUMS ----"
-          cat SHA256SUMS
+          if compgen -G 'SHA256SUMS.*' > /dev/null; then
+            cat SHA256SUMS.* | sort -k2 > SHA256SUMS
+            rm -f SHA256SUMS.*
+            echo "---- SHA256SUMS ----"
+            cat SHA256SUMS
+          else
+            echo "::error::没有下载到任何产物"
+            exit 1
+          fi
+          {
+            echo "files<<__EOF__"
+            ls -1 stream-unpack-hdfs-*
+            echo "SHA256SUMS"
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
@@ -209,12 +246,7 @@ jobs:
           tag_name: build-${{ steps.vars.outputs.short_sha }}
           name: Linux build ${{ steps.vars.outputs.short_sha }} (x86_64 + aarch64)
           prerelease: true
-          files: |
-            stream-unpack-hdfs-x86_64-kylin-v10
-            stream-unpack-hdfs-x86_64-kylin-v10.tar.gz
-            stream-unpack-hdfs-aarch64-kylin-v10
-            stream-unpack-hdfs-aarch64-kylin-v10.tar.gz
-            SHA256SUMS
+          files: ${{ steps.pack.outputs.files }}
           body: |
             x86_64 与 aarch64 动态链接二进制，构建于 manylinux2014（glibc 2.17），
             可直接在以下系统运行：
@@ -234,6 +266,9 @@ jobs:
 
             使用方法见压缩包中的 `README.md` 与 `config.example.toml`。
             校验：`sha256sum -c SHA256SUMS`
+
+            说明：两个架构并行构建，若某一架构构建失败，则本次 Release 中缺少对应文件
+            （在 Actions 页面可查看该架构的失败日志）。
 
       - name: Write download summary
         run: |

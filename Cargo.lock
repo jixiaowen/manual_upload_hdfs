@@ -2431,6 +2431,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hdfs-native",
  "pbkdf2",
+ "roxmltree",
  "russh",
  "russh-sftp",
  "serde",

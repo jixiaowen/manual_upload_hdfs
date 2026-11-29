@@ -1,18 +1,29 @@
 # stream-unpack-hdfs 配置示例
 # 复制为 config.toml 后修改；命令行只需要传 SOURCE 和 HDFS_TARGET。
-# 私钥、密文密码都属于敏感信息，请控制文件权限（chmod 600 config.toml）。
+# 私钥、密文密码、keytab 都属于敏感信息，请控制文件权限（chmod 600 config.toml）。
 
 [general]
 # 调试日志（也可用环境变量 RUST_LOG 覆盖）
 verbose = false
 
 [hdfs]
-# NameNode 地址。若 HDFS_TARGET 直接写成 hdfs://nn:9000/path，这里可以留空/删除。
-namenode = "hdfs://namenode:9000"
+# Hadoop 客户端配置目录，其中需包含 core-site.xml / hdfs-site.xml。
+# NameService（fs.defaultFS）直接取自 core-site.xml，无需在此单独配置 NameNode。
+# 省略时依次使用环境变量 HADOOP_CONF_DIR、HADOOP_HOME/etc/hadoop。
+hadoop_conf_dir = "/etc/hadoop/conf"
 # 覆盖已存在的 HDFS 文件（默认 false，即遇到已存在文件报错）
 overwrite = false
 # 丢弃 tar 条目路径开头的目录层数
 strip_components = 0
+
+[kerberos]
+# HDFS 以 Kerberos 方式连接。
+# 方式一（推荐，免密运维）：留空本节，先用 kinit 获取票据（可设置 KRB5CCNAME），
+#   客户端会自动使用系统默认 ccache。
+# 方式二：显式指定 principal + keytab 或 cache：
+# principal = "hdfs@EXAMPLE.COM"
+# keytab = "/etc/security/keytabs/stream-unpack.keytab"
+# cache = "FILE:/tmp/krb5cc_1000"   # 与 keytab 二选一
 
 [sftp]
 # 密码必须用 enc:v1: 密文，明文会被拒绝：

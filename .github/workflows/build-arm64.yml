@@ -1,6 +1,9 @@
-name: Build ARM64 binary (CentOS compatible)
+name: Build ARM64 binary (CentOS 7+, Kerberos enabled)
 
-# 每次 push（任意分支/标签）后构建静态 aarch64 二进制并上传，可直接下载。
+# 每次 push（任意分支/标签）构建 aarch64 glibc 动态链接二进制并上传。
+# 为什么不用 musl 静态版：Kerberos 走 GSSAPI，需要运行时 dlopen libgssapi_krb5.so，
+# 而静态 musl 不支持 dlopen；因此在 ARM64 CentOS 7 容器中原生构建，
+# 产物兼容 CentOS 7/8/9 ARM64（glibc 2.17+）。
 on:
   push:
     branches: ["**"]
@@ -13,62 +16,83 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-musl
-
-      # cross 用 Docker 提供 aarch64 musl 工具链，产物是静态链接，
-      # 不依赖 CentOS 上的 glibc 版本（CentOS 7/8/9 ARM64 均可运行）。
-      - name: Install cross
-        uses: taiki-e/install-action@cross
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-unknown-linux-musl
-
-      - name: Build release binary
-        run: cross build --release --target aarch64-unknown-linux-musl
+      - name: Enable ARM64 emulation
+        uses: docker/setup-qemu-action@v3
 
       - name: Prepare version
         id: vars
         run: echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Verify static aarch64 binary
-        run: |
-          BIN=target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs
-          file "$BIN"
-          file "$BIN" | grep -q 'ARM aarch64'
-          file "$BIN" | grep -q 'statically linked'
-
-      - name: Package
+      - name: Build in ARM64 CentOS 7 container
         run: |
           set -euo pipefail
-          NAME="stream-unpack-hdfs-aarch64-unknown-linux-musl"
-          mkdir -p dist
-          cp target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs dist/
-          cp config.example.toml README.md dist/
-          tar -czf "${NAME}.tar.gz" -C dist .
-          cp target/aarch64-unknown-linux-musl/release/stream-unpack-hdfs "${NAME}"
-          sha256sum "${NAME}.tar.gz" "${NAME}" > SHA256SUMS
-          cat SHA256SUMS
+          if docker pull --platform linux/arm64 centos:7 >/dev/null 2>&1; then
+            IMAGE=centos:7
+          else
+            IMAGE=arm64v8/centos:7
+            docker pull --platform linux/arm64 "$IMAGE"
+          fi
+          echo "Using image: $IMAGE"
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD:/src" -w /src \
+            "$IMAGE" bash -lc '
+              set -euo pipefail
+              # CentOS 7 is EOL: point yum at the vault archives.
+              printf "%s\n" \
+                "[base]" \
+                "name=CentOS-7-Base" \
+                "baseurl=https://vault.centos.org/centos/7/os/aarch64/" \
+                "gpgcheck=0" \
+                "enabled=1" \
+                "[updates]" \
+                "name=CentOS-7-Updates" \
+                "baseurl=https://vault.centos.org/centos/7/updates/aarch64/" \
+                "gpgcheck=0" \
+                "enabled=1" \
+                "[extras]" \
+                "name=CentOS-7-Extras" \
+                "baseurl=https://vault.centos.org/centos/7/extras/aarch64/" \
+                "gpgcheck=0" \
+                "enabled=1" \
+                > /etc/yum.repos.d/CentOS-Base.repo
+              yum install -y gcc make curl tar gzip ca-certificates krb5-libs
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . /root/.cargo/env
+              rustc --version
+              cargo build --release
+              NAME=stream-unpack-hdfs-aarch64-centos7
+              mkdir -p dist
+              cp target/release/stream-unpack-hdfs dist/
+              cp config.example.toml README.md dist/
+              tar -czf "${NAME}.tar.gz" -C dist .
+              cp target/release/stream-unpack-hdfs "${NAME}"
+              sha256sum "${NAME}.tar.gz" "${NAME}" > SHA256SUMS
+              cat SHA256SUMS
+            '
+
+      - name: Verify binary architecture
+        run: |
+          BIN=stream-unpack-hdfs-aarch64-centos7
+          file "$BIN"
+          file "$BIN" | grep -q 'ARM aarch64'
+          file "$BIN" | grep -q 'dynamically linked'
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: stream-unpack-hdfs-aarch64-${{ steps.vars.outputs.short_sha }}
           path: |
-            stream-unpack-hdfs-aarch64-unknown-linux-musl
-            stream-unpack-hdfs-aarch64-unknown-linux-musl.tar.gz
+            stream-unpack-hdfs-aarch64-centos7
+            stream-unpack-hdfs-aarch64-centos7.tar.gz
             SHA256SUMS
           if-no-files-found: error
 
-      # 每次 push 生成一个可下载的 Release 资产，下载链接稳定、无需登录 Actions。
+      # 每次 push 生成可下载的 Release 资产，链接稳定、无需登录 Actions。
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -76,11 +100,12 @@ jobs:
           name: ARM64 build ${{ steps.vars.outputs.short_sha }}
           prerelease: true
           files: |
-            stream-unpack-hdfs-aarch64-unknown-linux-musl
-            stream-unpack-hdfs-aarch64-unknown-linux-musl.tar.gz
+            stream-unpack-hdfs-aarch64-centos7
+            stream-unpack-hdfs-aarch64-centos7.tar.gz
             SHA256SUMS
           body: |
-            静态 aarch64 (musl) 二进制，适用于 ARM64 架构的 CentOS 7/8/9。
+            aarch64 动态链接二进制，构建于 CentOS 7（glibc 2.17），适用于 ARM64 的 CentOS 7/8/9。
+            Kerberos 认证需要目标机安装 krb5-libs（提供 libgssapi_krb5.so）。
             使用方法：见压缩包中的 README.md 与 config.example.toml。
             校验：`sha256sum -c SHA256SUMS`
 

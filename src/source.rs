@@ -67,52 +67,70 @@ pub struct SftpOptions {
 }
 
 impl Source {
+    /// Basename of the source, used to name the output when SOURCE is a
+    /// standalone (non-tar) file.
+    pub fn file_name(&self) -> Option<String> {
+        match self {
+            Source::Local(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            Source::Sftp { remote_path, .. } => remote_path
+                .split('?')
+                .next()
+                .and_then(|path| path.rsplit('/').next())
+                .filter(|name| !name.is_empty())
+                .map(percent_decode),
+        }
+    }
+
     /// Parse a local path, `file://` URL or `sftp://` URL.
     pub fn parse(input: &str, sftp_options: &SftpOptions) -> Result<Self> {
-        if let Ok(url) = Url::parse(input) {
-            match url.scheme() {
-                "sftp" | "ssh" => {
-                    let username = if url.username().is_empty() {
-                        whoami().context("SFTP URL has no username")?
-                    } else {
-                        percent_decode(url.username())
-                    };
-                    let host = url
-                        .host_str()
-                        .context("SFTP URL is missing a host")?
-                        .to_string();
-                    let port = url.port().unwrap_or(22);
-                    let remote_path = format!(
-                        "{}{}",
-                        url.path(),
-                        url.query().map(|q| format!("?{}", q)).unwrap_or_default()
-                    );
-                    if remote_path.is_empty() || remote_path == "/" {
-                        bail!("SFTP URL must point to a file");
-                    }
-                    let password = if url.password().is_some() {
-                        Some(percent_decode(url.password().unwrap()))
-                    } else {
-                        sftp_options.password.clone()
-                    };
-                    Ok(Self::Sftp {
-                        host,
-                        port,
-                        username,
-                        password,
-                        key_path: sftp_options.key_path.clone(),
-                        key_passphrase: sftp_options.key_passphrase.clone(),
-                        remote_path,
-                    })
+        // A Windows path like C:/data/bundle.tar parses as scheme "c" in Url,
+        // so only treat inputs containing :// (file://, sftp://) as URLs.
+        if !input.contains("://") {
+            return Ok(Self::Local(PathBuf::from(input)));
+        }
+        let url = Url::parse(input).context("invalid source URL")?;
+        match url.scheme() {
+            "sftp" | "ssh" => {
+                let username = if url.username().is_empty() {
+                    whoami().context("SFTP URL has no username")?
+                } else {
+                    percent_decode(url.username())
+                };
+                let host = url
+                    .host_str()
+                    .context("SFTP URL is missing a host")?
+                    .to_string();
+                let port = url.port().unwrap_or(22);
+                let remote_path = format!(
+                    "{}{}",
+                    url.path(),
+                    url.query().map(|q| format!("?{}", q)).unwrap_or_default()
+                );
+                if remote_path.is_empty() || remote_path == "/" {
+                    bail!("SFTP URL must point to a file");
                 }
-                "file" => {
-                    let path = url.to_file_path().map_err(|_| anyhow!("invalid file:// URL"))?;
-                    Ok(Self::Local(path))
-                }
-                other => bail!("unsupported source URL scheme: {}", other),
+                let password = if url.password().is_some() {
+                    Some(percent_decode(url.password().unwrap()))
+                } else {
+                    sftp_options.password.clone()
+                };
+                Ok(Self::Sftp {
+                    host,
+                    port,
+                    username,
+                    password,
+                    key_path: sftp_options.key_path.clone(),
+                    key_passphrase: sftp_options.key_passphrase.clone(),
+                    remote_path,
+                })
             }
-        } else {
-            Ok(Self::Local(PathBuf::from(input)))
+            "file" => {
+                let path = url.to_file_path().map_err(|_| anyhow!("invalid file:// URL"))?;
+                Ok(Self::Local(path))
+            }
+            other => bail!("unsupported source URL scheme: {}", other),
         }
     }
 

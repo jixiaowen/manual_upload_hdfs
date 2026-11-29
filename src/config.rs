@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub general: GeneralConfig,
     pub hdfs: HdfsConfig,
+    pub kerberos: KerberosConfig,
     pub sftp: SftpConfig,
 }
 
@@ -30,12 +31,26 @@ impl Default for GeneralConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HdfsConfig {
-    /// NameNode URL；当命令行目标已是 hdfs://... 时可省略
-    pub namenode: Option<String>,
+    /// Hadoop 配置目录（含 core-site.xml / hdfs-site.xml）；
+    /// 省略时使用环境变量 HADOOP_CONF_DIR 或 HADOOP_HOME/etc/hadoop。
+    /// NameService 直接取自 core-site.xml 的 fs.defaultFS。
+    pub hadoop_conf_dir: Option<PathBuf>,
     /// 覆盖已存在的 HDFS 文件
     pub overwrite: bool,
     /// 丢弃 tar 条目路径开头的 N 层目录
     pub strip_components: usize,
+}
+
+/// Kerberos 认证参数。留空时使用系统默认 ccache（先 `kinit`，可设置 KRB5CCNAME）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct KerberosConfig {
+    /// Kerberos principal，例如 hdfs/@EXAMPLE.COM 或 hdfs/host@EXAMPLE.COM
+    pub principal: Option<String>,
+    /// keytab 文件路径（需同时提供 principal）
+    pub keytab: Option<PathBuf>,
+    /// credential cache，例如 FILE:/tmp/krb5cc_1000（需同时提供 principal）
+    pub cache: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -92,9 +107,12 @@ mod tests {
             [general]
             verbose = true
             [hdfs]
-            namenode = "hdfs://nn:9000"
+            hadoop_conf_dir = "/etc/hadoop/conf"
             overwrite = true
             strip_components = 2
+            [kerberos]
+            principal = "hdfs@EXAMPLE.COM"
+            keytab = "/etc/security/keytabs/stream.keytab"
             [sftp]
             password = "enc:v1:abc"
             key_path = "/keys/id_ed25519"
@@ -103,8 +121,13 @@ mod tests {
         )
         .unwrap();
         assert!(config.general.verbose);
-        assert_eq!(config.hdfs.namenode.as_deref(), Some("hdfs://nn:9000"));
+        assert_eq!(
+            config.hdfs.hadoop_conf_dir.as_deref(),
+            Some(Path::new("/etc/hadoop/conf"))
+        );
         assert_eq!(config.hdfs.strip_components, 2);
+        assert_eq!(config.kerberos.principal.as_deref(), Some("hdfs@EXAMPLE.COM"));
+        assert!(config.kerberos.keytab.is_some());
         assert_eq!(config.sftp.key_path.unwrap(), PathBuf::from("/keys/id_ed25519"));
     }
 }

@@ -16,6 +16,7 @@ hdfs-native = "0.15"
 pbkdf2 = { version = "0.13", features = ["sha2"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "4"
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 tar = "0.4"

@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod hadoop_conf;
 mod hdfs_sink;
 mod lzw;
 mod pipeline;
@@ -32,7 +33,7 @@ struct Args {
     #[arg(value_name = "SOURCE")]
     source: Option<String>,
 
-    /// HDFS 目标目录，例如 hdfs://nn:9000/user/data/out 或 /user/data/out
+    /// HDFS 目标目录，例如 /user/data/out（也可写 hdfs://<nameservice>/user/data/out）
     #[arg(value_name = "HDFS_TARGET")]
     target: Option<String>,
 
@@ -90,14 +91,34 @@ async fn run(source: String, target: String, config_path: &PathBuf) -> Result<()
     let config = Config::load(config_path)?;
     init_tracing(config.general.verbose);
 
-    let namenode_from_config = config.hdfs.namenode.clone();
-    let (namenode, target_dir) = parse_hdfs_target(&target, namenode_from_config.as_deref())?;
-    info!("NameNode: {}, target: {}", namenode, target_dir);
+    let conf_dir = hadoop_conf::resolve_conf_dir(config.hdfs.hadoop_conf_dir.as_deref())?;
+    let default_fs = hadoop_conf::default_fs(&conf_dir)?;
+    let target_dir = parse_hdfs_target(&target)?;
+    info!(
+        "Hadoop 配置目录: {}, fs.defaultFS: {}, 目标: {}",
+        conf_dir.display(),
+        default_fs,
+        target_dir
+    );
 
-    let client = ClientBuilder::new()
-        .with_url(&namenode)
-        .build()
-        .context("creating HDFS client")?;
+    // No with_url(): hdfs-native reads fs.defaultFS from core-site.xml in the
+    // resolved config directory, so NameService/HA failover comes from Hadoop config.
+    let mut builder = ClientBuilder::new()
+        .with_config_dir(conf_dir.to_string_lossy().into_owned());
+    if let Some(principal) = &config.kerberos.principal {
+        builder = builder.with_kerberos_principal(principal.clone());
+    }
+    if let Some(keytab) = &config.kerberos.keytab {
+        builder = builder.with_kerberos_keytab(keytab.to_string_lossy().into_owned());
+    }
+    if let Some(cache) = &config.kerberos.cache {
+        builder = builder.with_kerberos_cache(cache.clone());
+    }
+    info!("HDFS 使用 Kerberos 认证");
+    let client = builder
+        .build_async()
+        .await
+        .context("创建 HDFS 客户端（Kerberos）失败")?;
 
     let sftp_options = SftpOptions {
         password: config.sftp.password.clone(),
@@ -105,6 +126,7 @@ async fn run(source: String, target: String, config_path: &PathBuf) -> Result<()
         key_passphrase: config.sftp.key_passphrase.clone(),
     };
     let source = Source::parse(&source, &sftp_options)?;
+    let source_name = source.file_name();
     let reader = source.open().await?;
 
     // `Handle::current()` is only valid inside the runtime; capture it here and
@@ -121,9 +143,11 @@ async fn run(source: String, target: String, config_path: &PathBuf) -> Result<()
     };
 
     let sink = HdfsSink::new(client, handle);
-    let stats = tokio::task::spawn_blocking(move || extract(bridge, &sink, &options))
-        .await
-        .context("extraction task panicked")??;
+    let stats = tokio::task::spawn_blocking(move || {
+        extract(bridge, &sink, &options, source_name.as_deref())
+    })
+    .await
+    .context("extraction task panicked")??;
 
     println!(
         "完成：写入 {} 个文件，共 {} 字节到 HDFS",
@@ -132,27 +156,39 @@ async fn run(source: String, target: String, config_path: &PathBuf) -> Result<()
     Ok(())
 }
 
-/// Accepts `hdfs://host:port/path` or a bare path plus a namenode from config.
-fn parse_hdfs_target(target: &str, namenode: Option<&str>) -> Result<(String, String)> {
+/// Only the path part of HDFS_TARGET is used; the NameService always comes
+/// from `fs.defaultFS` in core-site.xml (not from the CLI or config file).
+fn parse_hdfs_target(target: &str) -> Result<String> {
     if let Ok(url) = Url::parse(target) {
-        if url.scheme() == "hdfs" {
-            let host = url.host_str().context("HDFS URL has no host")?;
-            let port = url.port().unwrap_or(8020);
+        if url.scheme() == "hdfs" || url.scheme() == "viewfs" {
             let path = url.path();
             if path.is_empty() || path == "/" {
-                bail!("HDFS target must be a directory path, not just the NameNode");
+                bail!("HDFS_TARGET 必须包含目录路径，不能只是 nameservice 地址");
             }
-            return Ok((format!("hdfs://{}:{}", host, port), path.to_string()));
+            return Ok(path.to_string());
         }
-    }
-    let namenode = namenode.context("在配置文件的 [hdfs] namenode 中提供 NameNode，或使用 hdfs:// 目标")?;
-    if !namenode.starts_with("hdfs://") {
-        bail!("[hdfs] namenode 必须以 hdfs:// 开头");
+        bail!("HDFS_TARGET 只支持绝对路径或 hdfs:// / viewfs:// URL");
     }
     if !target.starts_with('/') {
-        bail!("HDFS target path must be absolute (start with /)");
+        bail!("HDFS 目标路径必须是绝对路径（以 / 开头）");
     }
-    Ok((namenode.to_string(), target.to_string()))
+    Ok(target.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hdfs_target;
+
+    #[test]
+    fn target_keeps_only_path() {
+        assert_eq!(parse_hdfs_target("/user/out").unwrap(), "/user/out");
+        assert_eq!(
+            parse_hdfs_target("hdfs://mycluster/user/out").unwrap(),
+            "/user/out"
+        );
+        assert!(parse_hdfs_target("hdfs://mycluster").is_err());
+        assert!(parse_hdfs_target("relative/path").is_err());
+    }
 }
 
 fn init_tracing(verbose: bool) {

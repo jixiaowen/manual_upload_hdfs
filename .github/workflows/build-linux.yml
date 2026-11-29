@@ -1,0 +1,245 @@
+name: Build Linux binaries (Kylin V10 / x86_64 + aarch64 / Kerberos enabled)
+
+# 每次 push（任意分支）或打 v* 标签，构建 x86_64 与 aarch64 两个动态链接二进制。
+# Pull Request 只编译校验，不发布 Release。
+#
+# 构建基线：manylinux2014（CentOS 7 兼容，glibc 2.17 + gcc 10）
+#   * glibc 向下兼容：低版本系统上编译的产物可以在高版本系统上运行，
+#     因此 glibc 2.17 基线的产物可直接在麒麟 V10（SP1/SP2/SP3，glibc 2.28）上运行。
+#   * 同一份产物同时适配：银河麒麟 V10（x86_64/aarch64）、CentOS 7/8/9、
+#     RHEL/Rocky/Alma 8/9、openEuler 20.03+、Ubuntu 20.04+。
+#
+# 为什么不再用 centos:7 镜像直接编译：
+#   CentOS 7 已于 2024-06 EOL，官方 yum 源（mirrorlist/vault.centos.org）已不可用，
+#   容器内 `yum install` 必然失败，这是原 workflow 编译不通过的根因。
+#   manylinux2014 镜像自带 gcc/make/git/curl 且内置可用的 vault 源，无需联网装包。
+#
+# 为什么不是 musl 静态版：Kerberos 走 GSSAPI，需要运行时 dlopen libgssapi_krb5.so，
+#   而静态 musl 不支持 dlopen；所以产物为动态链接，目标机需安装 krb5-libs。
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rust_version:
+        description: "Rust 工具链版本（默认 stable）"
+        required: false
+        default: stable
+        type: string
+      native_arm_runner:
+        description: "aarch64 使用原生 arm64 runner（ubuntu-24.04-arm，需仓库已开放 arm64 runner）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  # 所有产物统一的 glibc 基线，用于编译后校验
+  GLIBC_BASELINE: "2.17"
+  RUST_VERSION: ${{ inputs.rust_version || 'stable' }}
+  # 产物名带 kylin-v10 前缀，便于运维选型；实际兼容范围见上方注释
+  SUFFIX: kylin-v10
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ${{ (matrix.arch == 'aarch64' && inputs.native_arm_runner == true) && 'ubuntu-24.04-arm' || matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            image: quay.io/pypa/manylinux2014_x86_64
+            # `file` 输出中的架构标识
+            file_arch: x86-64
+          - arch: aarch64
+            runner: ubuntu-24.04
+            platform: linux/arm64
+            image: quay.io/pypa/manylinux2014_aarch64
+            file_arch: ARM aarch64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # aarch64 默认在 x86 runner 上用 QEMU 原生镜像构建；若启用原生 arm runner 则跳过。
+      - name: Enable QEMU (arm64 emulation)
+        if: matrix.arch == 'aarch64' && inputs.native_arm_runner != true
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Prepare version
+        id: vars
+        run: |
+          echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "name=stream-unpack-hdfs-${{ matrix.arch }}-${SUFFIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Build in manylinux2014 container (${{ matrix.arch }})
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          IMAGE: ${{ matrix.image }}
+          ARCH: ${{ matrix.arch }}
+          NAME: ${{ steps.vars.outputs.name }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --platform "$PLATFORM" \
+            -v "$PWD:/src" -w /src \
+            -e ARCH="$ARCH" -e NAME="$NAME" -e RUST_VERSION="$RUST_VERSION" \
+            "$IMAGE" bash -lc '
+              set -euo pipefail
+              echo "== 环境检查 =="
+              ldd --version | head -1
+              gcc --version | head -1
+              uname -m
+
+              echo "== 安装 Rust 工具链 =="
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+              sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+              . "$HOME/.cargo/env"
+              rustc --version
+              cargo --version
+
+              echo "== 编译（--locked，不复写 Cargo.lock）=="
+              cargo build --release --locked
+
+              echo "== 打包 =="
+              mkdir -p dist
+              install -m 0755 target/release/stream-unpack-hdfs dist/
+              cp config.example.toml README.md dist/
+              tar -czf "${NAME}.tar.gz" -C dist .
+              install -m 0755 target/release/stream-unpack-hdfs "${NAME}"
+              sha256sum "${NAME}" "${NAME}.tar.gz" > "SHA256SUMS.${ARCH}"
+              cat "SHA256SUMS.${ARCH}"
+            '
+
+      - name: Verify binary (arch / glibc baseline / runtime deps)
+        env:
+          NAME: ${{ steps.vars.outputs.name }}
+          FILE_ARCH: ${{ matrix.file_arch }}
+        run: |
+          set -euo pipefail
+          file "$NAME"
+          file "$NAME" | grep -q "$FILE_ARCH"
+          file "$NAME" | grep -q 'dynamically linked'
+
+          # 1) 最高 GLIBC 符号版本必须 <= 基线（否则在麒麟 V10 上会报 GLIBC_x.y not found）
+          MAX_GLIBC=$(objdump -T "$NAME" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1 | sed 's/^GLIBC_//')
+          NEWEST=$(printf '%s\n%s\n' "$MAX_GLIBC" "$GLIBC_BASELINE" | sort -V | tail -1)
+          echo "最高 GLIBC 符号: $MAX_GLIBC（基线 $GLIBC_BASELINE）"
+          if [ "$NEWEST" != "$GLIBC_BASELINE" ]; then
+            echo "::error::产物依赖 GLIBC_$MAX_GLIBC，高于基线 $GLIBC_BASELINE，无法在麒麟 V10 上运行"
+            exit 1
+          fi
+
+          # 2) 运行期共享库依赖应只有 libc/libm/libdl/libpthread/librt/libgcc_s。
+          #    Kerberos 的 libgssapi_krb5.so 是运行时 dlopen 的，不应出现在 NEEDED 里。
+          readelf -d "$NAME" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u > /tmp/deps.txt
+          echo "运行时依赖："; cat /tmp/deps.txt
+          UNEXPECTED=$(grep -Ev '^(libc|libm|libdl|libpthread|librt|libgcc_s)\.so|^ld-linux' /tmp/deps.txt || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "::warning::存在非预期共享库依赖（目标机需同时安装）：$UNEXPECTED"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.vars.outputs.name }}-${{ steps.vars.outputs.short_sha }}
+          path: |
+            ${{ steps.vars.outputs.name }}
+            ${{ steps.vars.outputs.name }}.tar.gz
+            SHA256SUMS.${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write job summary
+        if: always() && steps.vars.outcome == 'success'
+        env:
+          NAME: ${{ steps.vars.outputs.name }}
+        run: |
+          {
+            echo "### ${{ matrix.arch }} 构建结果"
+            echo ""
+            echo "- 产物：\`$NAME\` / \`$NAME.tar.gz\`"
+            echo "- 基线：glibc $GLIBC_BASELINE（兼容麒麟 V10 等 glibc >= 2.17 的系统）"
+            echo "- 校验：\`sha256sum -c SHA256SUMS.${{ matrix.arch }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 单个 Release job 汇总两个架构，避免多个 matrix 分支同时写同一个 Release 冲突
+  release:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stream-unpack-hdfs-*
+          merge-multiple: true
+
+      - name: Prepare version
+        id: vars
+        run: echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge SHA256SUMS
+        run: |
+          set -euo pipefail
+          ls -l
+          cat SHA256SUMS.* | sort -k2 > SHA256SUMS
+          rm -f SHA256SUMS.*
+          echo "---- SHA256SUMS ----"
+          cat SHA256SUMS
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ steps.vars.outputs.short_sha }}
+          name: Linux build ${{ steps.vars.outputs.short_sha }} (x86_64 + aarch64)
+          prerelease: true
+          files: |
+            stream-unpack-hdfs-x86_64-kylin-v10
+            stream-unpack-hdfs-x86_64-kylin-v10.tar.gz
+            stream-unpack-hdfs-aarch64-kylin-v10
+            stream-unpack-hdfs-aarch64-kylin-v10.tar.gz
+            SHA256SUMS
+          body: |
+            x86_64 与 aarch64 动态链接二进制，构建于 manylinux2014（glibc 2.17），
+            可直接在以下系统运行：
+
+            - 银河麒麟 V10（SP1/SP2/SP3，x86_64 / aarch64，glibc 2.28）
+            - CentOS 7/8/9、RHEL / Rocky / Alma 8/9、openEuler 20.03+、Ubuntu 20.04+
+
+            按架构选择文件：
+
+            | 平台 | 二进制 | 打包 |
+            | --- | --- | --- |
+            | x86_64（Intel/AMD/海光/兆芯） | `stream-unpack-hdfs-x86_64-kylin-v10` | `...-x86_64-kylin-v10.tar.gz` |
+            | aarch64（飞腾/鲲鹏） | `stream-unpack-hdfs-aarch64-kylin-v10` | `...-aarch64-kylin-v10.tar.gz` |
+
+            Kerberos 认证需要目标机安装 `krb5-libs`（提供 `libgssapi_krb5.so`），
+            麒麟 V10 默认已安装。
+
+            使用方法见压缩包中的 `README.md` 与 `config.example.toml`。
+            校验：`sha256sum -c SHA256SUMS`
+
+      - name: Write download summary
+        run: |
+          {
+            echo "### 二进制已构建完成（x86_64 + aarch64）"
+            echo ""
+            echo "- [下载 Release 资产](https://github.com/${{ github.repository }}/releases/tag/build-${{ steps.vars.outputs.short_sha }})"
+            echo "- [下载 Actions artifact](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } >> "$GITHUB_STEP_SUMMARY"

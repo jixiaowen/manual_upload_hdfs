@@ -13,6 +13,7 @@ clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 getrandom = "0.4"
 hdfs-native = "0.15"
+oxiarc-lzw = "0.4.2"
 pbkdf2 = { version = "0.13", features = ["sha2"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "4"

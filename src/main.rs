@@ -2,7 +2,6 @@ mod config;
 mod crypto;
 mod hadoop_conf;
 mod hdfs_sink;
-mod lzw;
 mod pipeline;
 mod source;
 

@@ -2,9 +2,9 @@
 //! Nothing is ever written to the local disk.
 
 use crate::hdfs_sink::Sink;
-use crate::lzw::ZDecoder;
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
+use oxiarc_lzw::z::ZReader;
 use std::io::{self, Cursor, Read, Write};
 use tracing::{info, warn};
 use zip::read::read_zipfile_from_stream;
@@ -99,7 +99,9 @@ fn unwrap_payload<R: Read + 'static>(
     if head.starts_with(&[0x1f, 0x9d]) {
         info!("检测到 Unix compress 层：{}", name);
         let next = strip_compression_suffix(&name, &["z"]);
-        let decoder = ZDecoder::new(reader).context("解析 .Z 流失败")?;
+        // `ZReader` parses the 3-byte header lazily, so a malformed one shows up
+        // as an `io::Error` from the first read (inside the recursion below).
+        let decoder = ZReader::new(reader);
         return unwrap_payload(decoder, next, depth + 1);
     }
     if is_zip_magic(&head) {
@@ -221,7 +223,7 @@ fn extract_tar<R: Read>(source: R, sink: &dyn Sink, options: &ExtractOptions) ->
             stats.files += 1;
         } else if lower.ends_with(".z") {
             let out = strip_compression_suffix(&rel, &["z"]);
-            stats.bytes += write_stream(ZDecoder::new(&mut entry)?, &out, sink, options)?;
+            stats.bytes += write_stream(ZReader::new(&mut entry), &out, sink, options)?;
             stats.files += 1;
         } else {
             stats.bytes += write_stream(&mut entry, &rel, sink, options)?;
@@ -502,6 +504,40 @@ mod tests {
         )?;
         assert_eq!(stats.files, 1);
         assert_eq!(sink.0.lock().unwrap()["/out/report"], b"A");
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_z_round_trips_a_wide_stream() -> Result<()> {
+        // Text-like payload long enough to push the code width past 9 bits and
+        // make the encoder close (and pad) many eight-code blocks.
+        const SRC: &[u8] = b"the quick brown fox jumps over the lazy dog; \
+pack my box with five dozen liquor jugs; sphinx of black quartz, judge my vow. ";
+        let data: Vec<u8> = (0..20_000).map(|i| SRC[i % SRC.len()]).collect();
+        let z_bytes = oxiarc_lzw::z::compress(&data, 16).expect("compress");
+
+        let sink = MemorySink::default();
+        let stats = extract(
+            Cursor::new(z_bytes),
+            &sink,
+            &options(),
+            Some("dump/report.csv.Z"),
+        )?;
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.bytes, data.len() as u64);
+        let files = sink.0.lock().unwrap();
+        assert_eq!(files["/out/report.csv"], data);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_z_header() -> Result<()> {
+        // maxbits = 31 is outside 9..=16; the header is only parsed on first
+        // read, so the failure has to surface while the payload is consumed.
+        let z_bytes = [0x1f, 0x9d, 0x9f, 0x41, 0x00];
+        let sink = MemorySink::default();
+        assert!(extract(Cursor::new(z_bytes), &sink, &options(), Some("bad.Z")).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
         Ok(())
     }
 

@@ -1560,6 +1560,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "oxiarc-lzw"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdbc9cabfa012d717488d5293ff316c6d9e8a3beb5cca86f8b05934151802610"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "p256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2430,6 +2439,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "hdfs-native",
+ "oxiarc-lzw",
  "pbkdf2",
  "roxmltree",
  "russh",

@@ -15,7 +15,7 @@
   SyncIoBridge ──► 文件头嗅探（自动剥离 gzip / .Z 外层，最多 4 层）
                       │
                       ├─ tar ─► tar 流式解析 ─┬─ *.gz  ─► MultiGzDecoder ─┐
-                      │                       ├─ *.Z   ─► 内置 LZW 解码器 ─┼─► HDFS FileWriter
+                      │                       ├─ *.Z   ─► oxiarc-lzw ─────┼─► HDFS FileWriter
                       │                       ├─ *.zip ─► zip 流式读取 ───┘   （流式写）
                       │                       └─ 其他  ─► 原样拷贝
                       ├─ zip ─► zip 流式读取（逐条）─────────────────────► HDFS FileWriter
